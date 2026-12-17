@@ -1,0 +1,112 @@
+name: 📦 Dependency graph
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - bun.lock
+      - package.json
+      - .github/workflows/dependency-graph.yml
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: dependency-graph
+  cancel-in-progress: false
+
+jobs:
+  submit:
+    name: 📦 Submit Bun lockfile snapshot
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - name: Publish Bun dependency snapshot
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          bun -e '
+            const lock = Bun.JSONC.parse(await Bun.file("bun.lock").text())
+            const root = lock.workspaces?.[""] ?? {}
+            const runtime = new Set([
+              ...Object.keys(root.dependencies ?? {}),
+              ...Object.keys(root.optionalDependencies ?? {}),
+              ...Object.keys(root.peerDependencies ?? {}),
+            ])
+            const dev = new Set(Object.keys(root.devDependencies ?? {}))
+            const resolved = {}
+
+            for (const [key, entry] of Object.entries(lock.packages ?? {})) {
+              const spec = Array.isArray(entry) ? entry[0] : null
+              const m = typeof spec === "string" && /^(@[^/\s@]+\/[^/\s@]+|[^/\s@]+)@(\d+\.\d+\.\d+(?:-[\w.-]+)?(?:\+[\w.-]+)?)$/.exec(spec)
+              if (!m) continue
+              const name = encodeURIComponent(m[1]).replaceAll("%2F", "/")
+              const dep = {
+                package_url: `pkg:npm/${name}@${encodeURIComponent(m[2])}`,
+                relationship: runtime.has(key) || dev.has(key) ? "direct" : "indirect",
+              }
+              if (runtime.has(key)) dep.scope = "runtime"
+              else if (dev.has(key)) dep.scope = "development"
+              resolved[key] = dep
+            }
+
+            const direct = Object.fromEntries(
+              Object.entries(resolved).filter(([, d]) => d.relationship === "direct"),
+            )
+
+            const repo = process.env.GITHUB_REPOSITORY
+            const runId = process.env.GITHUB_RUN_ID
+            const res = await fetch(
+              `https://api.github.com/repos/${repo}/dependency-graph/snapshots`,
+              {
+                method: "POST",
+                headers: {
+                  Accept: "application/vnd.github+json",
+                  Authorization: `Bearer ${process.env.GH_TOKEN}`,
+                  "Content-Type": "application/json",
+                  "X-GitHub-Api-Version": "2022-11-28",
+                },
+                body: JSON.stringify({
+                  version: 0,
+                  sha: process.env.GITHUB_SHA,
+                  ref: process.env.GITHUB_REF,
+                  scanned: new Date().toISOString(),
+                  job: {
+                    id: runId,
+                    correlator: "bun-dependency-graph",
+                    html_url: `https://github.com/${repo}/actions/runs/${runId}`,
+                  },
+                  detector: {
+                    name: "bun-dependency-graph",
+                    version: "1.0.0",
+                    url: `https://github.com/${repo}`,
+                  },
+                  manifests: {
+                    "bun.lock": {
+                      name: "bun.lock",
+                      file: { source_location: "bun.lock" },
+                      resolved,
+                    },
+                    "package.json": {
+                      name: "package.json",
+                      file: { source_location: "package.json" },
+                      resolved: direct,
+                    },
+                  },
+                }),
+              },
+            )
+            if (!res.ok) throw new Error(`Snapshot failed (${res.status}): ${await res.text()}`)
+            console.log(`Submitted ${Object.keys(resolved).length} packages`, await res.json())
+          '
